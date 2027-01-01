@@ -1,0 +1,751 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: d2d1: Implement ID2D1Geometry::CombineWithGeometry()
+
+Cures:  HD patch, crash when it builds the round mask of the minimap.
+Needed: S4 with the HD patch. Goes into d2d1.dll.
+
+Wine only has an empty function here. Both shapes are turned into straight
+lines, cut where they cross, and each piece is kept if the combined result
+differs between its two sides. The pieces are joined to closed figures. Curves
+come back as short straight lines. Also adds Simplify() for geometry groups.
+
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -4183,14 +4183,655 @@ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Tessellate(ID2D1PathGeometry1
+     return d2d_geometry_tessellate(&geometry->ID2D1Geometry_iface, transform, tolerance, sink);
+ }
+ 
++struct d2d_combine_point
++{
++    double x, y;
++};
++
++struct d2d_combine_edge
++{
++    size_t v[2];
++    unsigned int shape;
++};
++
++struct d2d_combine_split
++{
++    size_t edge;
++    size_t v;
++    double t;
++};
++
++struct d2d_combine
++{
++    ID2D1SimplifiedGeometrySink ID2D1SimplifiedGeometrySink_iface;
++    HRESULT hr;
++
++    /* Flattening state. */
++    unsigned int shape;
++    D2D1_FILL_MODE fill_mode[2];
++    float tolerance;
++    BOOL figure_filled;
++    D2D1_POINT_2F figure_start, current;
++
++    struct
++    {
++        struct d2d_combine_point p[2];
++        unsigned int shape;
++    } *segments;
++    size_t segments_size;
++    size_t segment_count;
++
++    struct d2d_combine_point *vertices;
++    size_t vertices_size;
++    size_t vertex_count;
++    double eps;
++
++    struct d2d_combine_edge *edges;
++    size_t edges_size;
++    size_t edge_count;
++
++    struct d2d_combine_split *splits;
++    size_t splits_size;
++    size_t split_count;
++};
++
++static inline struct d2d_combine *impl_from_combine_sink(ID2D1SimplifiedGeometrySink *iface)
++{
++    return CONTAINING_RECORD(iface, struct d2d_combine, ID2D1SimplifiedGeometrySink_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_combine_sink_QueryInterface(ID2D1SimplifiedGeometrySink *iface,
++        REFIID iid, void **out)
++{
++    if (IsEqualGUID(iid, &IID_ID2D1SimplifiedGeometrySink) || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        *out = iface;
++        return S_OK;
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d2d_combine_sink_AddRef(ID2D1SimplifiedGeometrySink *iface)
++{
++    return 2;
++}
++
++static ULONG STDMETHODCALLTYPE d2d_combine_sink_Release(ID2D1SimplifiedGeometrySink *iface)
++{
++    return 1;
++}
++
++static void STDMETHODCALLTYPE d2d_combine_sink_SetFillMode(ID2D1SimplifiedGeometrySink *iface, D2D1_FILL_MODE mode)
++{
++    struct d2d_combine *c = impl_from_combine_sink(iface);
++
++    c->fill_mode[c->shape] = mode;
++}
++
++static void STDMETHODCALLTYPE d2d_combine_sink_SetSegmentFlags(ID2D1SimplifiedGeometrySink *iface,
++        D2D1_PATH_SEGMENT flags)
++{
++}
++
++static void d2d_combine_add_segment(struct d2d_combine *c, const D2D1_POINT_2F *p0, const D2D1_POINT_2F *p1)
++{
++    if (!c->figure_filled || (p0->x == p1->x && p0->y == p1->y))
++        return;
++
++    if (!d2d_array_reserve((void **)&c->segments, &c->segments_size, c->segment_count + 1, sizeof(*c->segments)))
++    {
++        c->hr = E_OUTOFMEMORY;
++        return;
++    }
++
++    c->segments[c->segment_count].p[0].x = p0->x;
++    c->segments[c->segment_count].p[0].y = p0->y;
++    c->segments[c->segment_count].p[1].x = p1->x;
++    c->segments[c->segment_count].p[1].y = p1->y;
++    c->segments[c->segment_count].shape = c->shape;
++    ++c->segment_count;
++}
++
++static void STDMETHODCALLTYPE d2d_combine_sink_BeginFigure(ID2D1SimplifiedGeometrySink *iface,
++        D2D1_POINT_2F start_point, D2D1_FIGURE_BEGIN figure_begin)
++{
++    struct d2d_combine *c = impl_from_combine_sink(iface);
++
++    /* Hollow figures don't contribute to the filled area. */
++    c->figure_filled = figure_begin == D2D1_FIGURE_BEGIN_FILLED;
++    c->figure_start = c->current = start_point;
++}
++
++static void STDMETHODCALLTYPE d2d_combine_sink_AddLines(ID2D1SimplifiedGeometrySink *iface,
++        const D2D1_POINT_2F *points, UINT32 count)
++{
++    struct d2d_combine *c = impl_from_combine_sink(iface);
++    UINT32 i;
++
++    for (i = 0; i < count; ++i)
++    {
++        d2d_combine_add_segment(c, &c->current, &points[i]);
++        c->current = points[i];
++    }
++}
++
++static void STDMETHODCALLTYPE d2d_combine_sink_AddBeziers(ID2D1SimplifiedGeometrySink *iface,
++        const D2D1_BEZIER_SEGMENT *beziers, UINT32 count)
++{
++    struct d2d_combine *c = impl_from_combine_sink(iface);
++    D2D1_POINT_2F p;
++    UINT32 i;
++
++    for (i = 0; i < count; ++i)
++    {
++        p = c->current;
++        d2d_geometry_flatten_cubic(iface, &p, &beziers[i], c->tolerance);
++    }
++}
++
++static void STDMETHODCALLTYPE d2d_combine_sink_EndFigure(ID2D1SimplifiedGeometrySink *iface,
++        D2D1_FIGURE_END figure_end)
++{
++    struct d2d_combine *c = impl_from_combine_sink(iface);
++
++    /* Open figures are implicitly closed for filling. */
++    d2d_combine_add_segment(c, &c->current, &c->figure_start);
++    c->current = c->figure_start;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_combine_sink_Close(ID2D1SimplifiedGeometrySink *iface)
++{
++    return S_OK;
++}
++
++static const struct ID2D1SimplifiedGeometrySinkVtbl d2d_combine_sink_vtbl =
++{
++    d2d_combine_sink_QueryInterface,
++    d2d_combine_sink_AddRef,
++    d2d_combine_sink_Release,
++    d2d_combine_sink_SetFillMode,
++    d2d_combine_sink_SetSegmentFlags,
++    d2d_combine_sink_BeginFigure,
++    d2d_combine_sink_AddLines,
++    d2d_combine_sink_AddBeziers,
++    d2d_combine_sink_EndFigure,
++    d2d_combine_sink_Close,
++};
++
++static BOOL d2d_combine_add_vertex(struct d2d_combine *c, double x, double y, size_t *idx)
++{
++    size_t i;
++
++    for (i = 0; i < c->vertex_count; ++i)
++    {
++        if (fabs(c->vertices[i].x - x) <= c->eps && fabs(c->vertices[i].y - y) <= c->eps)
++        {
++            *idx = i;
++            return TRUE;
++        }
++    }
++
++    if (!d2d_array_reserve((void **)&c->vertices, &c->vertices_size, c->vertex_count + 1, sizeof(*c->vertices)))
++        return FALSE;
++    c->vertices[c->vertex_count].x = x;
++    c->vertices[c->vertex_count].y = y;
++    *idx = c->vertex_count++;
++
++    return TRUE;
++}
++
++static BOOL d2d_combine_add_split(struct d2d_combine *c, size_t edge_idx, size_t v)
++{
++    const struct d2d_combine_edge *edge = &c->edges[edge_idx];
++    const struct d2d_combine_point *a, *b, *p;
++    double dx, dy;
++
++    if (v == edge->v[0] || v == edge->v[1])
++        return TRUE;
++
++    if (!d2d_array_reserve((void **)&c->splits, &c->splits_size, c->split_count + 1, sizeof(*c->splits)))
++        return FALSE;
++
++    a = &c->vertices[edge->v[0]];
++    b = &c->vertices[edge->v[1]];
++    p = &c->vertices[v];
++    dx = b->x - a->x;
++    dy = b->y - a->y;
++
++    c->splits[c->split_count].edge = edge_idx;
++    c->splits[c->split_count].v = v;
++    c->splits[c->split_count].t = ((p->x - a->x) * dx + (p->y - a->y) * dy) / (dx * dx + dy * dy);
++    ++c->split_count;
++
++    return TRUE;
++}
++
++static int __cdecl d2d_combine_split_compare(const void *a, const void *b)
++{
++    const struct d2d_combine_split *s0 = a, *s1 = b;
++
++    if (s0->edge != s1->edge)
++        return s0->edge < s1->edge ? -1 : 1;
++    if (s0->t != s1->t)
++        return s0->t < s1->t ? -1 : 1;
++    return 0;
++}
++
++/* Builds a set of edges from the flattened segments of both geometries,
++ * split at every intersection, so that no edge interior touches any other
++ * edge except a coincident one. */
++static HRESULT d2d_combine_build_edges(struct d2d_combine *c)
++{
++    struct d2d_combine_edge *edges, *e0, *e1;
++    const struct d2d_combine_point *a0, *a1, *b0, *b1, *p;
++    double scale = 0.0, r_x, r_y, s_x, s_y, d, t, u, len2;
++    size_t i, j, v0, v1, edge_count, prev;
++    BOOL last;
++
++    for (i = 0; i < c->segment_count; ++i)
++    {
++        for (j = 0; j < 2; ++j)
++        {
++            scale = max(scale, fabs(c->segments[i].p[j].x));
++            scale = max(scale, fabs(c->segments[i].p[j].y));
++        }
++    }
++    c->eps = scale * 1e-6;
++
++    for (i = 0; i < c->segment_count; ++i)
++    {
++        if (!d2d_combine_add_vertex(c, c->segments[i].p[0].x, c->segments[i].p[0].y, &v0)
++                || !d2d_combine_add_vertex(c, c->segments[i].p[1].x, c->segments[i].p[1].y, &v1))
++            return E_OUTOFMEMORY;
++        if (v0 == v1)
++            continue;
++        if (!d2d_array_reserve((void **)&c->edges, &c->edges_size, c->edge_count + 1, sizeof(*c->edges)))
++            return E_OUTOFMEMORY;
++        c->edges[c->edge_count].v[0] = v0;
++        c->edges[c->edge_count].v[1] = v1;
++        c->edges[c->edge_count].shape = c->segments[i].shape;
++        ++c->edge_count;
++    }
++
++    /* Proper intersections. */
++    for (i = 0; i < c->edge_count; ++i)
++    {
++        for (j = i + 1; j < c->edge_count; ++j)
++        {
++            e0 = &c->edges[i];
++            e1 = &c->edges[j];
++            a0 = &c->vertices[e0->v[0]];
++            a1 = &c->vertices[e0->v[1]];
++            b0 = &c->vertices[e1->v[0]];
++            b1 = &c->vertices[e1->v[1]];
++
++            if (max(a0->x, a1->x) + c->eps < min(b0->x, b1->x) || max(b0->x, b1->x) + c->eps < min(a0->x, a1->x)
++                    || max(a0->y, a1->y) + c->eps < min(b0->y, b1->y)
++                    || max(b0->y, b1->y) + c->eps < min(a0->y, a1->y))
++                continue;
++
++            r_x = a1->x - a0->x;
++            r_y = a1->y - a0->y;
++            s_x = b1->x - b0->x;
++            s_y = b1->y - b0->y;
++            d = r_x * s_y - r_y * s_x;
++            /* Parallel edges; overlaps are handled below. */
++            if (fabs(d) <= 1e-12 * sqrt((r_x * r_x + r_y * r_y) * (s_x * s_x + s_y * s_y)))
++                continue;
++
++            t = ((b0->x - a0->x) * s_y - (b0->y - a0->y) * s_x) / d;
++            u = ((b0->x - a0->x) * r_y - (b0->y - a0->y) * r_x) / d;
++            if (t < 0.0 || t > 1.0 || u < 0.0 || u > 1.0)
++                continue;
++
++            if (!d2d_combine_add_vertex(c, a0->x + t * r_x, a0->y + t * r_y, &v0))
++                return E_OUTOFMEMORY;
++            if (!d2d_combine_add_split(c, i, v0) || !d2d_combine_add_split(c, j, v0))
++                return E_OUTOFMEMORY;
++        }
++    }
++
++    /* Vertices lying on edges: T-junctions and overlapping collinear edges. */
++    for (i = 0; i < c->edge_count; ++i)
++    {
++        a0 = &c->vertices[c->edges[i].v[0]];
++        a1 = &c->vertices[c->edges[i].v[1]];
++        r_x = a1->x - a0->x;
++        r_y = a1->y - a0->y;
++        len2 = r_x * r_x + r_y * r_y;
++
++        for (j = 0; j < c->vertex_count; ++j)
++        {
++            if (j == c->edges[i].v[0] || j == c->edges[i].v[1])
++                continue;
++            p = &c->vertices[j];
++            if (p->x < min(a0->x, a1->x) - c->eps || p->x > max(a0->x, a1->x) + c->eps
++                    || p->y < min(a0->y, a1->y) - c->eps || p->y > max(a0->y, a1->y) + c->eps)
++                continue;
++            t = ((p->x - a0->x) * r_x + (p->y - a0->y) * r_y) / len2;
++            if (t <= 0.0 || t >= 1.0)
++                continue;
++            d = fabs((p->x - a0->x) * r_y - (p->y - a0->y) * r_x) / sqrt(len2);
++            if (d > c->eps)
++                continue;
++            if (!d2d_combine_add_split(c, i, j))
++                return E_OUTOFMEMORY;
++        }
++    }
++
++    /* Replace the edges by their split parts. */
++    qsort(c->splits, c->split_count, sizeof(*c->splits), d2d_combine_split_compare);
++    edges = c->edges;
++    edge_count = c->edge_count;
++    c->edges = NULL;
++    c->edges_size = c->edge_count = 0;
++    for (i = 0, j = 0; i < edge_count; ++i)
++    {
++        prev = edges[i].v[0];
++        for (;; ++j)
++        {
++            last = !(j < c->split_count && c->splits[j].edge == i);
++            v1 = last ? edges[i].v[1] : c->splits[j].v;
++
++            if (v1 != prev)
++            {
++                if (!d2d_array_reserve((void **)&c->edges, &c->edges_size, c->edge_count + 1, sizeof(*c->edges)))
++                {
++                    free(edges);
++                    return E_OUTOFMEMORY;
++                }
++                c->edges[c->edge_count].v[0] = prev;
++                c->edges[c->edge_count].v[1] = v1;
++                c->edges[c->edge_count].shape = edges[i].shape;
++                ++c->edge_count;
++                prev = v1;
++            }
++
++            if (last)
++                break;
++        }
++    }
++    free(edges);
++
++    return S_OK;
++}
++
++static int __cdecl d2d_combine_edge_compare(const void *a, const void *b)
++{
++    const struct d2d_combine_edge *e0 = a, *e1 = b;
++    size_t k0[2], k1[2];
++
++    k0[0] = min(e0->v[0], e0->v[1]);
++    k0[1] = max(e0->v[0], e0->v[1]);
++    k1[0] = min(e1->v[0], e1->v[1]);
++    k1[1] = max(e1->v[0], e1->v[1]);
++
++    if (k0[0] != k1[0])
++        return k0[0] < k1[0] ? -1 : 1;
++    if (k0[1] != k1[1])
++        return k0[1] < k1[1] ? -1 : 1;
++    return 0;
++}
++
++static BOOL d2d_combine_is_inside(D2D1_FILL_MODE fill_mode, int winding)
++{
++    return fill_mode == D2D1_FILL_MODE_ALTERNATE ? winding & 1 : !!winding;
++}
++
++static BOOL d2d_combine_op(D2D1_COMBINE_MODE mode, BOOL a, BOOL b)
++{
++    switch (mode)
++    {
++        case D2D1_COMBINE_MODE_UNION:
++            return a || b;
++        case D2D1_COMBINE_MODE_INTERSECT:
++            return a && b;
++        case D2D1_COMBINE_MODE_XOR:
++            return a != b;
++        case D2D1_COMBINE_MODE_EXCLUDE:
++        default:
++            return a && !b;
++    }
++}
++
++static int __cdecl d2d_combine_out_compare(const void *a, const void *b)
++{
++    const struct d2d_combine_edge *e0 = a, *e1 = b;
++
++    if (e0->v[0] != e1->v[0])
++        return e0->v[0] < e1->v[0] ? -1 : 1;
++    return 0;
++}
++
++static HRESULT d2d_combine_emit(struct d2d_combine *c, D2D1_COMBINE_MODE mode, ID2D1SimplifiedGeometrySink *sink)
++{
++    size_t out_size = 0, out_count = 0, loop_size = 0, loop_count, points_size = 0, point_count;
++    size_t g0, g1, i, k, start, v, va, vb, *first = NULL, *loop = NULL;
++    int winding[2], sum[2], w_left[2], w_right[2];
++    const struct d2d_combine_point *a, *b, *p, *q, *r;
++    struct d2d_combine_edge *out = NULL;
++    D2D1_POINT_2F *points = NULL;
++    double x, mx, my, ux, uy, wx, wy;
++    BOOL left, right, q_left, *used = NULL;
++    HRESULT hr = S_OK;
++
++    qsort(c->edges, c->edge_count, sizeof(*c->edges), d2d_combine_edge_compare);
++
++    /* Classify each group of coincident edges by the fill on either side. */
++    for (g0 = 0; g0 < c->edge_count; g0 = g1)
++    {
++        for (g1 = g0 + 1; g1 < c->edge_count; ++g1)
++        {
++            if (d2d_combine_edge_compare(&c->edges[g0], &c->edges[g1]))
++                break;
++        }
++
++        va = min(c->edges[g0].v[0], c->edges[g0].v[1]);
++        vb = max(c->edges[g0].v[0], c->edges[g0].v[1]);
++        a = &c->vertices[va];
++        b = &c->vertices[vb];
++        mx = (a->x + b->x) / 2.0;
++        my = (a->y + b->y) / 2.0;
++
++        /* Crossing an edge from its right side to its left side increments
++         * the winding number by one. */
++        sum[0] = sum[1] = 0;
++        for (i = g0; i < g1; ++i)
++            sum[c->edges[i].shape] += c->edges[i].v[0] == va ? 1 : -1;
++
++        /* Winding numbers of a point infinitesimally to the right of, and
++         * above the midpoint, using a ray cast towards +x. The coincident
++         * edges pass through the midpoint, and are never crossed. */
++        winding[0] = winding[1] = 0;
++        for (i = 0; i < c->edge_count; ++i)
++        {
++            if (i == g0)
++            {
++                i = g1 - 1;
++                continue;
++            }
++            p = &c->vertices[c->edges[i].v[0]];
++            q = &c->vertices[c->edges[i].v[1]];
++            if ((p->y <= my) == (q->y <= my))
++                continue;
++            x = p->x + (my - p->y) * (q->x - p->x) / (q->y - p->y);
++            if (x > mx)
++                winding[c->edges[i].shape] += q->y > p->y ? 1 : -1;
++        }
++
++        /* That point is on the left side of a->b if a->b points towards -y,
++         * or for horizontal edges, if it points towards +x. */
++        q_left = b->y < a->y || (b->y == a->y && b->x > a->x);
++        for (k = 0; k < 2; ++k)
++        {
++            w_left[k] = q_left ? winding[k] : winding[k] + sum[k];
++            w_right[k] = q_left ? winding[k] - sum[k] : winding[k];
++        }
++
++        left = d2d_combine_op(mode, d2d_combine_is_inside(c->fill_mode[0], w_left[0]),
++                d2d_combine_is_inside(c->fill_mode[1], w_left[1]));
++        right = d2d_combine_op(mode, d2d_combine_is_inside(c->fill_mode[0], w_right[0]),
++                d2d_combine_is_inside(c->fill_mode[1], w_right[1]));
++        if (left == right)
++            continue;
++
++        if (!d2d_array_reserve((void **)&out, &out_size, out_count + 1, sizeof(*out)))
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
++        /* Keep the filled area on the left side of every output edge. */
++        out[out_count].v[0] = left ? va : vb;
++        out[out_count].v[1] = left ? vb : va;
++        out[out_count].shape = 0;
++        ++out_count;
++    }
++
++    if (!out_count)
++        goto done;
++
++    /* Chain the output edges into closed figures. */
++    qsort(out, out_count, sizeof(*out), d2d_combine_out_compare);
++    if (!(first = calloc(c->vertex_count + 1, sizeof(*first))) || !(used = calloc(out_count, sizeof(*used))))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    for (i = 0, v = 0; v <= c->vertex_count; ++v)
++    {
++        while (i < out_count && out[i].v[0] < v)
++            ++i;
++        first[v] = i;
++    }
++
++    for (start = 0; start < out_count; ++start)
++    {
++        if (used[start])
++            continue;
++
++        loop_count = 0;
++        i = start;
++        for (;;)
++        {
++            used[i] = TRUE;
++            if (!d2d_array_reserve((void **)&loop, &loop_size, loop_count + 1, sizeof(*loop)))
++            {
++                hr = E_OUTOFMEMORY;
++                goto done;
++            }
++            loop[loop_count++] = out[i].v[0];
++            if ((v = out[i].v[1]) == out[start].v[0])
++                break;
++            for (i = first[v]; i < first[v + 1]; ++i)
++            {
++                if (!used[i])
++                    break;
++            }
++            if (i == first[v + 1])
++            {
++                WARN("Failed to close figure.\n");
++                loop_count = 0;
++                break;
++            }
++        }
++
++        /* Drop collinear vertices. */
++        for (i = 0, k = 0; i < loop_count; ++i)
++        {
++            p = &c->vertices[k ? loop[k - 1] : loop[loop_count - 1]];
++            q = &c->vertices[loop[i]];
++            r = &c->vertices[loop[(i + 1) % loop_count]];
++            ux = q->x - p->x;
++            uy = q->y - p->y;
++            wx = r->x - q->x;
++            wy = r->y - q->y;
++            if (ux * wx + uy * wy > 0.0
++                    && fabs(ux * wy - uy * wx) <= 1e-7 * sqrt((ux * ux + uy * uy) * (wx * wx + wy * wy)))
++                continue;
++            loop[k++] = loop[i];
++        }
++        if ((point_count = k) < 3)
++            continue;
++
++        if (!d2d_array_reserve((void **)&points, &points_size, point_count, sizeof(*points)))
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
++        for (i = 0; i < point_count; ++i)
++            d2d_point_set(&points[i], c->vertices[loop[i]].x, c->vertices[loop[i]].y);
++
++        ID2D1SimplifiedGeometrySink_BeginFigure(sink, points[0], D2D1_FIGURE_BEGIN_FILLED);
++        ID2D1SimplifiedGeometrySink_AddLines(sink, &points[1], point_count - 1);
++        ID2D1SimplifiedGeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
++    }
++
++done:
++    free(points);
++    free(loop);
++    free(used);
++    free(first);
++    free(out);
++
++    return hr;
++}
++
++static HRESULT d2d_geometry_combine(ID2D1Geometry *geometry, ID2D1Geometry *input_geometry,
++        D2D1_COMBINE_MODE combine_mode, const D2D1_MATRIX_3X2_F *transform, float tolerance,
++        ID2D1SimplifiedGeometrySink *sink)
++{
++    struct d2d_combine c = {{&d2d_combine_sink_vtbl}};
++    HRESULT hr;
++
++    if (!input_geometry || !sink)
++        return E_INVALIDARG;
++    if (combine_mode > D2D1_COMBINE_MODE_EXCLUDE)
++    {
++        WARN("Invalid combine mode %#x.\n", combine_mode);
++        return E_INVALIDARG;
++    }
++
++    if (!(tolerance > 0.0f))
++        tolerance = D2D1_DEFAULT_FLATTENING_TOLERANCE;
++    c.tolerance = tolerance;
++    c.fill_mode[0] = c.fill_mode[1] = D2D1_FILL_MODE_ALTERNATE;
++
++    c.shape = 0;
++    hr = ID2D1Geometry_Simplify(geometry, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, NULL,
++            tolerance, &c.ID2D1SimplifiedGeometrySink_iface);
++    if (SUCCEEDED(hr))
++        hr = c.hr;
++    if (SUCCEEDED(hr))
++    {
++        c.shape = 1;
++        hr = ID2D1Geometry_Simplify(input_geometry, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, transform,
++                tolerance, &c.ID2D1SimplifiedGeometrySink_iface);
++    }
++    if (SUCCEEDED(hr))
++        hr = c.hr;
++    if (SUCCEEDED(hr))
++        hr = d2d_combine_build_edges(&c);
++    if (SUCCEEDED(hr))
++        hr = d2d_combine_emit(&c, combine_mode, sink);
++
++    free(c.segments);
++    free(c.vertices);
++    free(c.edges);
++    free(c.splits);
++
++    return hr;
++}
++
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_CombineWithGeometry(ID2D1PathGeometry1 *iface,
+         ID2D1Geometry *geometry, D2D1_COMBINE_MODE combine_mode, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p stub!\n",
++    TRACE("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, geometry, combine_mode, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_combine((ID2D1Geometry *)iface, geometry, combine_mode, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *iface,
+@@ -4702,10 +5343,10 @@ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_CombineWithGeometry(ID2D1E
+         ID2D1Geometry *geometry, D2D1_COMBINE_MODE combine_mode, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p stub!\n",
++    TRACE("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, geometry, combine_mode, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_combine((ID2D1Geometry *)iface, geometry, combine_mode, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_Outline(ID2D1EllipseGeometry *iface,
+@@ -5153,10 +5794,10 @@ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_CombineWithGeometry(ID2D
+         ID2D1Geometry *geometry, D2D1_COMBINE_MODE combine_mode, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p stub!\n",
++    TRACE("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, geometry, combine_mode, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_combine((ID2D1Geometry *)iface, geometry, combine_mode, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_Outline(ID2D1RectangleGeometry *iface,
+@@ -5555,10 +6196,10 @@ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_CombineWithGeome
+         ID2D1RoundedRectangleGeometry *iface, ID2D1Geometry *geometry, D2D1_COMBINE_MODE combine_mode,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p stub!\n",
++    TRACE("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, geometry, combine_mode, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_combine((ID2D1Geometry *)iface, geometry, combine_mode, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_Outline(ID2D1RoundedRectangleGeometry *iface,
+@@ -5957,10 +6598,10 @@ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_CombineWithGeometry(ID
+         ID2D1Geometry *geometry, D2D1_COMBINE_MODE combine_mode, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p stub!\n",
++    TRACE("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, geometry, combine_mode, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_combine((ID2D1Geometry *)iface, geometry, combine_mode, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_Outline(ID2D1TransformedGeometry *iface,
+@@ -6230,10 +6871,12 @@ static HRESULT STDMETHODCALLTYPE d2d_geometry_group_Simplify(ID2D1GeometryGroup
+         D2D1_GEOMETRY_SIMPLIFICATION_OPTION option, const D2D1_MATRIX_3X2_F *transform, float tolerance,
+         ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, option %#x, transform %p, tolerance %.8e, sink %p stub!.\n",
++    struct d2d_geometry *geometry = impl_from_ID2D1GeometryGroup(iface);
++
++    TRACE("iface %p, option %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, option, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return ID2D1PathGeometry_Simplify(geometry->u.group.path, option, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_geometry_group_Tessellate(ID2D1GeometryGroup *iface,
+@@ -6248,10 +6891,10 @@ static HRESULT STDMETHODCALLTYPE d2d_geometry_group_CombineWithGeometry(ID2D1Geo
+         ID2D1Geometry *geometry, D2D1_COMBINE_MODE combine_mode, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p stub!\n",
++    TRACE("iface %p, geometry %p, combine_mode %#x, transform %p, tolerance %.8e, sink %p.\n",
+             iface, geometry, combine_mode, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_combine((ID2D1Geometry *)iface, geometry, combine_mode, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_geometry_group_Outline(ID2D1GeometryGroup *iface,

@@ -1,0 +1,82 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: dwrite: Support HitTestTextPosition() in lines with only spaces
+
+Cures:  HD patch, crash when the statistics button in the game is used.
+Needed: S4 with the HD patch. Goes into dwrite.dll. Builds on patch 07.
+
+Lines with only spaces have no runs, and Wine reported an error. Work out the
+box from the widths of the spaces.
+
+--- a/dlls/dwrite/layout.c
++++ b/dlls/dwrite/layout.c
+@@ -4518,6 +4518,60 @@ static struct layout_effective_run *layout_get_effective_run_for_position(struct
+     return NULL;
+ }
+ 
++/* Positions in whitespace-only lines are not covered by effective runs. Compute the metrics
++ * from the cluster metrics of the line instead. */
++static HRESULT layout_hit_test_position_from_clusters(struct dwrite_textlayout *layout, UINT32 position,
++        BOOL is_trailinghit, float *point_x, float *point_y, DWRITE_HIT_TEST_METRICS *metrics)
++{
++    BOOL is_rtl = layout->format.readingdir == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT;
++    UINT32 line_start = 0, cluster_position, c;
++    struct layout_line *line, *found = NULL;
++    float top = 0.0f, left = 0.0f;
++
++    LIST_FOR_EACH_ENTRY(line, &layout->lines, struct layout_line, entry)
++    {
++        if (position < line_start + line->metrics.length)
++        {
++            found = line;
++            break;
++        }
++        line_start += line->metrics.length;
++        top += line->metrics.height;
++    }
++    if (!found)
++        return E_FAIL;
++
++    for (c = 0; c < layout->cluster_count; ++c)
++    {
++        const DWRITE_CLUSTER_METRICS *cluster = &layout->clustermetrics[c];
++
++        cluster_position = layout->clusters[c].position + layout->clusters[c].run->start_position;
++        if (cluster_position + cluster->length <= line_start)
++            continue;
++
++        if (position < cluster_position + cluster->length)
++        {
++            metrics->textPosition = cluster_position;
++            metrics->length = cluster->length;
++            metrics->left = left;
++            metrics->top = top;
++            metrics->width = cluster->width;
++            metrics->height = found->metrics.height;
++            metrics->bidiLevel = is_rtl ? 1 : 0;
++            metrics->isText = TRUE;
++            metrics->isTrimmed = FALSE;
++
++            *point_x = metrics->left + (is_trailinghit ? metrics->width : 0.0f);
++            *point_y = metrics->top;
++            return S_OK;
++        }
++
++        left += cluster->width;
++    }
++
++    return E_FAIL;
++}
++
+ static HRESULT WINAPI dwritetextlayout_HitTestTextPosition(IDWriteTextLayout4 *iface,
+         UINT32 position, BOOL is_trailinghit, FLOAT *point_x, FLOAT *point_y, DWRITE_HIT_TEST_METRICS *metrics)
+ {
+@@ -4587,6 +4641,9 @@ static HRESULT WINAPI dwritetextlayout_HitTestTextPosition(IDWriteTextLayout4 *i
+ 
+     if (!(run = layout_get_effective_run_for_position(layout, position)))
+     {
++        if (SUCCEEDED(hr = layout_hit_test_position_from_clusters(layout, position, is_trailinghit,
++                point_x, point_y, metrics)))
++            return hr;
+         FIXME("Couldn't find a run for position %u\n", position);
+         return E_FAIL;
+     }

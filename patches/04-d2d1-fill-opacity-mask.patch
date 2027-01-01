@@ -1,0 +1,123 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: d2d1: Implement FillOpacityMask()
+
+Cures:  HD patch, missing highlight of menu items under the pointer and missing
+        parts of the chat box.
+Needed: S4 with the HD patch. Goes into d2d1.dll.
+
+Wine only has an empty function here. Fill the target rectangle with the brush
+and use the mask picture as its opacity.
+
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -1148,13 +1148,72 @@ static void STDMETHODCALLTYPE d2d_device_context_FillMesh(ID2D1DeviceContext6 *i
+         d2d_command_list_fill_mesh(context->target.command_list, context, mesh, brush);
+ }
+ 
++static void d2d_device_context_fill_opacity_mask(struct d2d_device_context *context, ID2D1Bitmap *mask,
++        ID2D1Brush *brush, const D2D1_RECT_F *dst_rect, const D2D1_RECT_F *src_rect)
++{
++    D2D1_BITMAP_BRUSH_PROPERTIES1 bitmap_brush_desc;
++    ID2D1RectangleGeometry *geometry;
++    D2D1_BRUSH_PROPERTIES brush_desc;
++    struct d2d_brush *mask_brush;
++    D2D1_SIZE_F size;
++    D2D1_RECT_F s, d;
++    HRESULT hr;
++
++    size = ID2D1Bitmap_GetSize(mask);
++    d2d_rect_set(&s, 0.0f, 0.0f, size.width, size.height);
++    if (src_rect && src_rect->left <= src_rect->right && src_rect->top <= src_rect->bottom)
++        d2d_rect_intersect(&s, src_rect);
++    if (s.left == s.right || s.top == s.bottom)
++        return;
++
++    if (dst_rect)
++        d = *dst_rect;
++    else
++        d2d_rect_set(&d, 0.0f, 0.0f, s.right - s.left, s.bottom - s.top);
++    if (d.left == d.right || d.top == d.bottom)
++        return;
++
++    /* Map the source rectangle of the mask onto the destination rectangle, and use the mask as
++     * opacity brush while filling the destination rectangle with the given brush. */
++    bitmap_brush_desc.extendModeX = D2D1_EXTEND_MODE_CLAMP;
++    bitmap_brush_desc.extendModeY = D2D1_EXTEND_MODE_CLAMP;
++    bitmap_brush_desc.interpolationMode = D2D1_INTERPOLATION_MODE_LINEAR;
++
++    brush_desc.opacity = 1.0f;
++    brush_desc.transform._11 = fabsf((d.right - d.left) / (s.right - s.left));
++    brush_desc.transform._21 = 0.0f;
++    brush_desc.transform._31 = min(d.left, d.right) - min(s.left, s.right) * brush_desc.transform._11;
++    brush_desc.transform._12 = 0.0f;
++    brush_desc.transform._22 = fabsf((d.bottom - d.top) / (s.bottom - s.top));
++    brush_desc.transform._32 = min(d.top, d.bottom) - min(s.top, s.bottom) * brush_desc.transform._22;
++
++    if (FAILED(hr = d2d_bitmap_brush_create(context->factory, mask, &bitmap_brush_desc, &brush_desc, &mask_brush)))
++    {
++        ERR("Failed to create opacity mask brush, hr %#lx.\n", hr);
++        return;
++    }
++
++    if (FAILED(hr = ID2D1Factory_CreateRectangleGeometry(context->factory, &d, &geometry)))
++    {
++        ERR("Failed to create geometry, hr %#lx.\n", hr);
++        ID2D1Brush_Release(&mask_brush->ID2D1Brush_iface);
++        return;
++    }
++
++    d2d_device_context_fill_geometry(context, unsafe_impl_from_ID2D1Geometry((ID2D1Geometry *)geometry),
++            unsafe_impl_from_ID2D1Brush(brush), mask_brush);
++
++    ID2D1RectangleGeometry_Release(geometry);
++    ID2D1Brush_Release(&mask_brush->ID2D1Brush_iface);
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_FillOpacityMask(ID2D1DeviceContext6 *iface,
+         ID2D1Bitmap *mask, ID2D1Brush *brush, D2D1_OPACITY_MASK_CONTENT content,
+         const D2D1_RECT_F *dst_rect, const D2D1_RECT_F *src_rect)
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+ 
+-    FIXME("iface %p, mask %p, brush %p, content %#x, dst_rect %s, src_rect %s stub!\n",
++    TRACE("iface %p, mask %p, brush %p, content %#x, dst_rect %s, src_rect %s.\n",
+             iface, mask, brush, content, debug_d2d_rect_f(dst_rect), debug_d2d_rect_f(src_rect));
+ 
+     if (FAILED(context->error.code))
+@@ -1172,8 +1231,12 @@ static void STDMETHODCALLTYPE d2d_device_context_FillOpacityMask(ID2D1DeviceCont
+         return;
+     }
+ 
+-    if (context->target.type == D2D_TARGET_COMMAND_LIST)
++    if (context->target.type == D2D_TARGET_UNKNOWN)
++        d2d_device_context_set_error(context, D2DERR_WRONG_STATE);
++    else if (context->target.type == D2D_TARGET_COMMAND_LIST)
+         d2d_command_list_fill_opacity_mask(context->target.command_list, context, mask, brush, dst_rect, src_rect);
++    else
++        d2d_device_context_fill_opacity_mask(context, mask, brush, dst_rect, src_rect);
+ }
+ 
+ static void d2d_device_context_draw_bitmap(struct d2d_device_context *context, ID2D1Bitmap *bitmap,
+@@ -2844,7 +2907,7 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_FillOpacityM
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+ 
+-    FIXME("iface %p, mask %p, brush %p, dst_rect %s, src_rect %s stub!\n",
++    TRACE("iface %p, mask %p, brush %p, dst_rect %s, src_rect %s.\n",
+             iface, mask, brush, debug_d2d_rect_f(dst_rect), debug_d2d_rect_f(src_rect));
+ 
+     if (FAILED(context->error.code))
+@@ -2856,8 +2919,12 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_FillOpacityM
+         return;
+     }
+ 
+-    if (context->target.type == D2D_TARGET_COMMAND_LIST)
++    if (context->target.type == D2D_TARGET_UNKNOWN)
++        d2d_device_context_set_error(context, D2DERR_WRONG_STATE);
++    else if (context->target.type == D2D_TARGET_COMMAND_LIST)
+         d2d_command_list_fill_opacity_mask(context->target.command_list, context, mask, brush, dst_rect, src_rect);
++    else
++        d2d_device_context_fill_opacity_mask(context, mask, brush, dst_rect, src_rect);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateFilledGeometryRealization(ID2D1DeviceContext6 *iface,

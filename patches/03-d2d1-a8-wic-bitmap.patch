@@ -1,0 +1,27 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: d2d1: Accept 8bppAlpha pictures as A8 bitmaps
+
+Cures:  HD patch, masks that cannot be loaded (works together with patch 06).
+Needed: S4 with the HD patch. Goes into d2d1.dll.
+
+--- a/dlls/d2d1/bitmap.c
++++ b/dlls/d2d1/bitmap.c
+@@ -710,6 +710,7 @@ HRESULT d2d_bitmap_create_from_wic_bitmap(struct d2d_device_context *context, IW
+         {&GUID_WICPixelFormat32bppPRGBA, {DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}},
+         {&GUID_WICPixelFormat32bppBGR,   {DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE}},
+         {&GUID_WICPixelFormat32bppRGB,   {DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_IGNORE}},
++        {&GUID_WICPixelFormat8bppAlpha,  {DXGI_FORMAT_A8_UNORM,       D2D1_ALPHA_MODE_PREMULTIPLIED}},
+     };
+ 
+     if (FAILED(hr = IWICBitmapSource_GetSize(bitmap_source, &size.width, &size.height)))
+@@ -765,6 +766,10 @@ HRESULT d2d_bitmap_create_from_wic_bitmap(struct d2d_device_context *context, IW
+             bpp = 4;
+             break;
+ 
++        case DXGI_FORMAT_A8_UNORM:
++            bpp = 1;
++            break;
++
+         default:
+             FIXME("Unhandled format %#x.\n", bitmap_desc.pixelFormat.format);
+             return D2DERR_UNSUPPORTED_PIXEL_FORMAT;

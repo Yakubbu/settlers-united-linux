@@ -1,0 +1,433 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: d2d1: Draw the output of some built-in effects in DrawImage()
+
+Cures:  HD patch, missing team colour icons and wrong look of disabled buttons.
+Needed: S4 with the HD patch. Goes into d2d1.dll.
+
+Wine draws nothing when a picture comes out of an effect. Work out the effects
+Flood, Composite, Blend, Saturation and Scale on the CPU, over the area of the
+first bitmap, and draw the result as a bitmap.
+
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -2776,6 +2776,411 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_DrawGlyphRun
+     d2d_device_context_draw_glyph_run(context, baseline_origin, glyph_run, glyph_run_desc, brush, measuring_mode);
+ }
+ 
++/* Software evaluation of a few built-in effects, so that DrawImage() can draw their
++ * output. The effect graph is evaluated over the pixel area of the first bitmap found
++ * in it, with premultiplied float colours. Scale effects are applied when drawing. */
++struct d2d_cpu_effect_eval
++{
++    struct d2d_device_context *context;
++    unsigned int width, height;
++    unsigned int depth;
++};
++
++static struct d2d_bitmap *d2d_effect_graph_find_bitmap(ID2D1Image *image, unsigned int depth)
++{
++    struct d2d_bitmap *ret = NULL;
++    ID2D1Effect *effect;
++    ID2D1Bitmap *bitmap;
++    ID2D1Image *input;
++    UINT32 i, count;
++
++    if (!image || depth > 16)
++        return NULL;
++
++    if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))
++    {
++        ret = unsafe_impl_from_ID2D1Bitmap(bitmap);
++        ID2D1Bitmap_Release(bitmap);
++        return ret;
++    }
++
++    if (FAILED(ID2D1Image_QueryInterface(image, &IID_ID2D1Effect, (void **)&effect)))
++        return NULL;
++
++    count = ID2D1Effect_GetInputCount(effect);
++    for (i = 0; i < count && !ret; ++i)
++    {
++        ID2D1Effect_GetInput(effect, i, &input);
++        ret = d2d_effect_graph_find_bitmap(input, depth + 1);
++        if (input)
++            ID2D1Image_Release(input);
++    }
++    ID2D1Effect_Release(effect);
++
++    return ret;
++}
++
++static HRESULT d2d_cpu_effect_read_bitmap(struct d2d_cpu_effect_eval *eval, struct d2d_bitmap *bitmap,
++        float *out)
++{
++    D2D1_BITMAP_PROPERTIES1 desc;
++    struct d2d_bitmap *staging;
++    D2D1_MAPPED_RECT map;
++    unsigned int x, y;
++    HRESULT hr;
++
++    if (bitmap->format.format != DXGI_FORMAT_B8G8R8A8_UNORM && bitmap->format.format != DXGI_FORMAT_R8G8B8A8_UNORM
++            && bitmap->format.format != DXGI_FORMAT_A8_UNORM)
++    {
++        FIXME("Unhandled bitmap format %#x.\n", bitmap->format.format);
++        return E_NOTIMPL;
++    }
++
++    desc.pixelFormat = bitmap->format;
++    desc.dpiX = bitmap->dpi_x;
++    desc.dpiY = bitmap->dpi_y;
++    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
++    desc.colorContext = NULL;
++    if (FAILED(hr = d2d_bitmap_create(eval->context, bitmap->pixel_size, NULL, 0, &desc, &staging)))
++        return hr;
++
++    if (SUCCEEDED(hr = ID2D1Bitmap1_CopyFromBitmap(&staging->ID2D1Bitmap1_iface, NULL,
++            (ID2D1Bitmap *)&bitmap->ID2D1Bitmap1_iface, NULL))
++            && SUCCEEDED(hr = ID2D1Bitmap1_Map(&staging->ID2D1Bitmap1_iface, D2D1_MAP_OPTIONS_READ, &map)))
++    {
++        for (y = 0; y < eval->height; ++y)
++        {
++            for (x = 0; x < eval->width; ++x)
++            {
++                float *dst = &out[(y * eval->width + x) * 4];
++                const BYTE *src;
++
++                if (x >= bitmap->pixel_size.width || y >= bitmap->pixel_size.height)
++                {
++                    dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
++                    continue;
++                }
++
++                if (bitmap->format.format == DXGI_FORMAT_A8_UNORM)
++                {
++                    src = map.bits + y * map.pitch + x;
++                    dst[0] = dst[1] = dst[2] = 0.0f;
++                    dst[3] = src[0] / 255.0f;
++                    continue;
++                }
++
++                src = map.bits + y * map.pitch + x * 4;
++                if (bitmap->format.format == DXGI_FORMAT_B8G8R8A8_UNORM)
++                {
++                    dst[0] = src[2] / 255.0f;
++                    dst[2] = src[0] / 255.0f;
++                }
++                else
++                {
++                    dst[0] = src[0] / 255.0f;
++                    dst[2] = src[2] / 255.0f;
++                }
++                dst[1] = src[1] / 255.0f;
++                dst[3] = bitmap->format.alphaMode == D2D1_ALPHA_MODE_IGNORE ? 1.0f : src[3] / 255.0f;
++            }
++        }
++        ID2D1Bitmap1_Unmap(&staging->ID2D1Bitmap1_iface);
++    }
++
++    ID2D1Bitmap1_Release(&staging->ID2D1Bitmap1_iface);
++    return hr;
++}
++
++static float d2d_blend_channel(D2D1_BLEND_MODE mode, float s, float d)
++{
++    switch (mode)
++    {
++        case D2D1_BLEND_MODE_MULTIPLY:     return s * d;
++        case D2D1_BLEND_MODE_SCREEN:       return s + d - s * d;
++        case D2D1_BLEND_MODE_DARKEN:       return min(s, d);
++        case D2D1_BLEND_MODE_LIGHTEN:      return max(s, d);
++        case D2D1_BLEND_MODE_COLOR_BURN:   return d >= 1.0f ? 1.0f : s <= 0.0f ? 0.0f : 1.0f - min(1.0f, (1.0f - d) / s);
++        case D2D1_BLEND_MODE_LINEAR_BURN:  return max(0.0f, s + d - 1.0f);
++        case D2D1_BLEND_MODE_COLOR_DODGE:  return d <= 0.0f ? 0.0f : s >= 1.0f ? 1.0f : min(1.0f, d / (1.0f - s));
++        case D2D1_BLEND_MODE_LINEAR_DODGE: return min(1.0f, s + d);
++        case D2D1_BLEND_MODE_OVERLAY:      return d <= 0.5f ? 2.0f * s * d : 1.0f - 2.0f * (1.0f - s) * (1.0f - d);
++        case D2D1_BLEND_MODE_HARD_LIGHT:   return s <= 0.5f ? 2.0f * s * d : 1.0f - 2.0f * (1.0f - s) * (1.0f - d);
++        case D2D1_BLEND_MODE_SOFT_LIGHT:
++            if (s <= 0.5f)
++                return d - (1.0f - 2.0f * s) * d * (1.0f - d);
++            return d + (2.0f * s - 1.0f) * ((d <= 0.25f ? ((16.0f * d - 12.0f) * d + 4.0f) * d : sqrtf(d)) - d);
++        case D2D1_BLEND_MODE_LINEAR_LIGHT: return min(1.0f, max(0.0f, d + 2.0f * s - 1.0f));
++        case D2D1_BLEND_MODE_DIFFERENCE:   return fabsf(s - d);
++        case D2D1_BLEND_MODE_EXCLUSION:    return s + d - 2.0f * s * d;
++        case D2D1_BLEND_MODE_SUBTRACT:     return max(0.0f, d - s);
++        case D2D1_BLEND_MODE_DIVISION:     return s <= 0.0f ? 1.0f : min(1.0f, d / s);
++        default:
++            FIXME("Unhandled blend mode %#x.\n", mode);
++            return s;
++    }
++}
++
++static HRESULT d2d_cpu_effect_eval_image(struct d2d_cpu_effect_eval *eval, ID2D1Image *image,
++        float *out, D2D1_VECTOR_2F *scale);
++
++static HRESULT d2d_cpu_effect_eval_input(struct d2d_cpu_effect_eval *eval, ID2D1Effect *effect,
++        UINT32 index, float *out, D2D1_VECTOR_2F *scale)
++{
++    ID2D1Image *input = NULL;
++    HRESULT hr;
++
++    if (index < ID2D1Effect_GetInputCount(effect))
++        ID2D1Effect_GetInput(effect, index, &input);
++    if (!input)
++    {
++        memset(out, 0, eval->width * eval->height * 4 * sizeof(*out));
++        scale->x = scale->y = 1.0f;
++        return S_OK;
++    }
++    hr = d2d_cpu_effect_eval_image(eval, input, out, scale);
++    ID2D1Image_Release(input);
++    return hr;
++}
++
++static HRESULT d2d_cpu_effect_eval_image(struct d2d_cpu_effect_eval *eval, ID2D1Image *image,
++        float *out, D2D1_VECTOR_2F *scale)
++{
++    size_t i, count = eval->width * eval->height;
++    D2D1_VECTOR_2F scale2;
++    ID2D1Effect *effect;
++    ID2D1Bitmap *bitmap;
++    float *tmp = NULL;
++    HRESULT hr = S_OK;
++    CLSID clsid;
++    UINT32 mode;
++
++    scale->x = scale->y = 1.0f;
++
++    if (++eval->depth > 16)
++    {
++        --eval->depth;
++        return E_FAIL;
++    }
++
++    if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))
++    {
++        hr = d2d_cpu_effect_read_bitmap(eval, unsafe_impl_from_ID2D1Bitmap(bitmap), out);
++        ID2D1Bitmap_Release(bitmap);
++        --eval->depth;
++        return hr;
++    }
++
++    if (FAILED(ID2D1Image_QueryInterface(image, &IID_ID2D1Effect, (void **)&effect)))
++    {
++        FIXME("Unhandled image %p.\n", image);
++        --eval->depth;
++        return E_NOTIMPL;
++    }
++
++    ID2D1Effect_GetValue(effect, D2D1_PROPERTY_CLSID, D2D1_PROPERTY_TYPE_CLSID, (BYTE *)&clsid, sizeof(clsid));
++
++    if (IsEqualGUID(&clsid, &CLSID_D2D1Flood))
++    {
++        D2D1_VECTOR_4F c;
++
++        ID2D1Effect_GetValue(effect, D2D1_FLOOD_PROP_COLOR, D2D1_PROPERTY_TYPE_VECTOR4, (BYTE *)&c, sizeof(c));
++        for (i = 0; i < count; ++i)
++        {
++            out[i * 4 + 0] = c.x * c.w;
++            out[i * 4 + 1] = c.y * c.w;
++            out[i * 4 + 2] = c.z * c.w;
++            out[i * 4 + 3] = c.w;
++        }
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D1Composite) || IsEqualGUID(&clsid, &CLSID_D2D1Blend))
++    {
++        BOOL composite = IsEqualGUID(&clsid, &CLSID_D2D1Composite);
++        UINT32 j, input_count = composite ? max(2, ID2D1Effect_GetInputCount(effect)) : 2;
++
++        ID2D1Effect_GetValue(effect, 0, D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&mode, sizeof(mode));
++        if (!(tmp = malloc(count * 4 * sizeof(*tmp))))
++            hr = E_OUTOFMEMORY;
++        if (SUCCEEDED(hr))
++            hr = d2d_cpu_effect_eval_input(eval, effect, 0, out, scale);
++        for (j = 1; j < input_count && SUCCEEDED(hr); ++j)
++        {
++            if (FAILED(hr = d2d_cpu_effect_eval_input(eval, effect, j, tmp, &scale2)))
++                break;
++            if (scale2.x != scale->x || scale2.y != scale->y)
++                FIXME("Inputs with different scales.\n");
++
++            for (i = 0; i < count; ++i)
++            {
++                float *d = &out[i * 4], *s = &tmp[i * 4], fa, fb;
++                unsigned int k;
++
++                if (!composite)
++                {
++                    float as = s[3], ad = d[3];
++
++                    for (k = 0; k < 3; ++k)
++                    {
++                        float cs = as > 0.0f ? s[k] / as : 0.0f, cd = ad > 0.0f ? d[k] / ad : 0.0f;
++
++                        d[k] = s[k] * (1.0f - ad) + d[k] * (1.0f - as) + as * ad * d2d_blend_channel(mode, cs, cd);
++                    }
++                    d[3] = as + ad - as * ad;
++                    continue;
++                }
++
++                switch (mode)
++                {
++                    case D2D1_COMPOSITE_MODE_SOURCE_OVER:      fa = 1.0f;        fb = 1.0f - s[3]; break;
++                    case D2D1_COMPOSITE_MODE_DESTINATION_OVER: fa = 1.0f - d[3]; fb = 1.0f;        break;
++                    case D2D1_COMPOSITE_MODE_SOURCE_IN:        fa = d[3];        fb = 0.0f;        break;
++                    case D2D1_COMPOSITE_MODE_DESTINATION_IN:   fa = 0.0f;        fb = s[3];        break;
++                    case D2D1_COMPOSITE_MODE_SOURCE_OUT:       fa = 1.0f - d[3]; fb = 0.0f;        break;
++                    case D2D1_COMPOSITE_MODE_DESTINATION_OUT:  fa = 0.0f;        fb = 1.0f - s[3]; break;
++                    case D2D1_COMPOSITE_MODE_SOURCE_ATOP:      fa = d[3];        fb = 1.0f - s[3]; break;
++                    case D2D1_COMPOSITE_MODE_DESTINATION_ATOP: fa = 1.0f - d[3]; fb = s[3];        break;
++                    case D2D1_COMPOSITE_MODE_XOR:              fa = 1.0f - d[3]; fb = 1.0f - s[3]; break;
++                    case D2D1_COMPOSITE_MODE_PLUS:             fa = 1.0f;        fb = 1.0f;        break;
++                    case D2D1_COMPOSITE_MODE_SOURCE_COPY:
++                    case D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY: fa = 1.0f;     fb = 0.0f;        break;
++                    default:
++                        FIXME("Unhandled composite mode %#x.\n", mode);
++                        fa = 1.0f; fb = 1.0f - s[3];
++                        break;
++                }
++                for (k = 0; k < 4; ++k)
++                    d[k] = min(1.0f, fa * s[k] + fb * d[k]);
++            }
++        }
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D1Saturation))
++    {
++        float v;
++
++        ID2D1Effect_GetValue(effect, D2D1_SATURATION_PROP_SATURATION, D2D1_PROPERTY_TYPE_FLOAT,
++                (BYTE *)&v, sizeof(v));
++        if (SUCCEEDED(hr = d2d_cpu_effect_eval_input(eval, effect, 0, out, scale)))
++        {
++            for (i = 0; i < count; ++i)
++            {
++                float *p = &out[i * 4], a = p[3], r, g, b;
++
++                if (a <= 0.0f)
++                    continue;
++                r = p[0] / a; g = p[1] / a; b = p[2] / a;
++                p[0] = a * min(1.0f, max(0.0f, (0.213f + 0.787f * v) * r + (0.715f - 0.715f * v) * g + (0.072f - 0.072f * v) * b));
++                p[1] = a * min(1.0f, max(0.0f, (0.213f - 0.213f * v) * r + (0.715f + 0.285f * v) * g + (0.072f - 0.072f * v) * b));
++                p[2] = a * min(1.0f, max(0.0f, (0.213f - 0.213f * v) * r + (0.715f - 0.715f * v) * g + (0.072f + 0.928f * v) * b));
++            }
++        }
++    }
++    else if (IsEqualGUID(&clsid, &CLSID_D2D1Scale))
++    {
++        D2D1_VECTOR_2F s, center;
++
++        ID2D1Effect_GetValue(effect, D2D1_SCALE_PROP_SCALE, D2D1_PROPERTY_TYPE_VECTOR2, (BYTE *)&s, sizeof(s));
++        ID2D1Effect_GetValue(effect, D2D1_SCALE_PROP_CENTER_POINT, D2D1_PROPERTY_TYPE_VECTOR2,
++                (BYTE *)&center, sizeof(center));
++        if (center.x != 0.0f || center.y != 0.0f)
++            FIXME("Ignoring scale center point {%.8e, %.8e}.\n", center.x, center.y);
++        if (SUCCEEDED(hr = d2d_cpu_effect_eval_input(eval, effect, 0, out, scale)))
++        {
++            scale->x *= s.x;
++            scale->y *= s.y;
++        }
++    }
++    else
++    {
++        FIXME("Unhandled effect %s.\n", debugstr_guid(&clsid));
++        hr = E_NOTIMPL;
++    }
++
++    free(tmp);
++    ID2D1Effect_Release(effect);
++    --eval->depth;
++    return hr;
++}
++
++static void d2d_device_context_draw_effect(struct d2d_device_context *context, ID2D1Image *image,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode)
++{
++    struct d2d_cpu_effect_eval eval = {.context = context};
++    struct d2d_bitmap *domain, *result;
++    D2D1_BITMAP_PROPERTIES1 desc;
++    D2D1_RECT_F src, dst, *src_ptr = NULL;
++    D2D1_VECTOR_2F scale;
++    float *pixels = NULL;
++    D2D1_SIZE_U size;
++    size_t i, count;
++    BYTE *bytes = NULL;
++    HRESULT hr;
++
++    if (!(domain = d2d_effect_graph_find_bitmap(image, 0)))
++    {
++        FIXME("Effect graphs without bitmap inputs are not supported.\n");
++        return;
++    }
++
++    eval.width = domain->pixel_size.width;
++    eval.height = domain->pixel_size.height;
++    count = eval.width * eval.height;
++    if (!count || !(pixels = malloc(count * 4 * sizeof(*pixels))) || !(bytes = malloc(count * 4)))
++        goto done;
++
++    if (FAILED(hr = d2d_cpu_effect_eval_image(&eval, image, pixels, &scale)))
++    {
++        WARN("Failed to evaluate effect, hr %#lx.\n", hr);
++        goto done;
++    }
++
++    for (i = 0; i < count; ++i)
++    {
++        bytes[i * 4 + 0] = min(1.0f, max(0.0f, pixels[i * 4 + 2])) * 255.0f + 0.5f;
++        bytes[i * 4 + 1] = min(1.0f, max(0.0f, pixels[i * 4 + 1])) * 255.0f + 0.5f;
++        bytes[i * 4 + 2] = min(1.0f, max(0.0f, pixels[i * 4 + 0])) * 255.0f + 0.5f;
++        bytes[i * 4 + 3] = min(1.0f, max(0.0f, pixels[i * 4 + 3])) * 255.0f + 0.5f;
++    }
++
++    desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++    desc.dpiX = domain->dpi_x;
++    desc.dpiY = domain->dpi_y;
++    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
++    desc.colorContext = NULL;
++    size.width = eval.width;
++    size.height = eval.height;
++    if (FAILED(hr = d2d_bitmap_create(context, size, bytes, eval.width * 4, &desc, &result)))
++    {
++        WARN("Failed to create bitmap, hr %#lx.\n", hr);
++        goto done;
++    }
++
++    dst.left = target_offset ? target_offset->x : 0.0f;
++    dst.top = target_offset ? target_offset->y : 0.0f;
++    if (image_rect)
++    {
++        src.left = image_rect->left / scale.x;
++        src.top = image_rect->top / scale.y;
++        src.right = image_rect->right / scale.x;
++        src.bottom = image_rect->bottom / scale.y;
++        src_ptr = &src;
++        dst.right = dst.left + (image_rect->right - image_rect->left);
++        dst.bottom = dst.top + (image_rect->bottom - image_rect->top);
++    }
++    else
++    {
++        dst.right = dst.left + eval.width * 96.0f / domain->dpi_x * scale.x;
++        dst.bottom = dst.top + eval.height * 96.0f / domain->dpi_y * scale.y;
++    }
++
++    d2d_device_context_draw_bitmap(context, (ID2D1Bitmap *)&result->ID2D1Bitmap1_iface, &dst, 1.0f,
++            interpolation_mode, src_ptr, NULL, NULL);
++    ID2D1Bitmap1_Release(&result->ID2D1Bitmap1_iface);
++
++done:
++    free(bytes);
++    free(pixels);
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+         D2D1_COMPOSITE_MODE composite_mode)
+@@ -2814,7 +3219,7 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
+         return;
+     }
+ 
+-    FIXME("Unhandled image %p.\n", image);
++    d2d_device_context_draw_effect(context, image, target_offset, image_rect, interpolation_mode);
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_DrawGdiMetafile(ID2D1DeviceContext6 *iface,

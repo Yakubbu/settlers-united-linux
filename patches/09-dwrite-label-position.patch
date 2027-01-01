@@ -1,0 +1,38 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: dwrite: Respect vertical alignment at the end of the text
+
+Cures:  HD patch, labels on buttons placed too high.
+Needed: S4 with the HD patch. Goes into dwrite.dll. Builds on patches 07 and 08.
+
+The position after the last letter ignored the vertical alignment. The HD patch
+compares it with the first letter and moved its labels up.
+
+--- a/dlls/dwrite/layout.c
++++ b/dlls/dwrite/layout.c
+@@ -4526,7 +4526,7 @@ static HRESULT layout_hit_test_position_from_clusters(struct dwrite_textlayout *
+     BOOL is_rtl = layout->format.readingdir == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT;
+     UINT32 line_start = 0, cluster_position, c;
+     struct layout_line *line, *found = NULL;
+-    float top = 0.0f, left = 0.0f;
++    float top = layout->metrics.top, left = 0.0f;
+ 
+     LIST_FOR_EACH_ENTRY(line, &layout->lines, struct layout_line, entry)
+     {
+@@ -4610,7 +4610,7 @@ static HRESULT WINAPI dwritetextlayout_HitTestTextPosition(IDWriteTextLayout4 *i
+                     metrics->left = is_rtl ? layout->metrics.layoutWidth : 0.0f;
+                     break;
+             }
+-            metrics->top = 0.0f;
++            metrics->top = layout->metrics.top;
+             metrics->width = 0.0f;
+             metrics->height = list_empty(&layout->lines) ? 0.0f : line->metrics.height;
+             metrics->bidiLevel = is_rtl ? 1 : 0;
+@@ -4627,7 +4627,7 @@ static HRESULT WINAPI dwritetextlayout_HitTestTextPosition(IDWriteTextLayout4 *i
+         metrics->length = 0;
+         /* Empty box following the last run */
+         metrics->left = run->left + run->align_dx + run->width;
+-        metrics->top = layout->metrics.height - line->metrics.height;
++        metrics->top = layout->metrics.top + layout->metrics.height - line->metrics.height;
+         metrics->width = 0.0f;
+         metrics->height = line->metrics.height;
+         metrics->bidiLevel = level;

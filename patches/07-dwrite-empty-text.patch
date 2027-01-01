@@ -1,0 +1,49 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: dwrite: Fix a crash in HitTestTextPosition() for empty text
+
+Cures:  HD patch, crash at the start.
+Needed: S4 with the HD patch. Goes into dwrite.dll.
+
+An empty text has no runs, and Wine used a NULL pointer. Return an empty box at
+the start of the line.
+
+--- a/dlls/dwrite/layout.c
++++ b/dlls/dwrite/layout.c
+@@ -4417,7 +4417,36 @@ static HRESULT WINAPI dwritetextlayout_HitTestTextPosition(IDWriteTextLayout4 *i
+         struct layout_line *line = LIST_ENTRY(list_tail(&layout->lines), struct layout_line, entry);
+         UINT8 level;
+ 
+-        run = layout_get_trailing_effective_run(layout);
++        if (!(run = layout_get_trailing_effective_run(layout)))
++        {
++            BOOL is_rtl = layout->format.readingdir == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT;
++
++            /* Empty text, there is only a dummy line. */
++            metrics->textPosition = position;
++            metrics->length = 0;
++            switch (layout->format.textalignment)
++            {
++                case DWRITE_TEXT_ALIGNMENT_TRAILING:
++                    metrics->left = is_rtl ? 0.0f : layout->metrics.layoutWidth;
++                    break;
++                case DWRITE_TEXT_ALIGNMENT_CENTER:
++                    metrics->left = layout->metrics.layoutWidth / 2.0f;
++                    break;
++                default:
++                    metrics->left = is_rtl ? layout->metrics.layoutWidth : 0.0f;
++                    break;
++            }
++            metrics->top = 0.0f;
++            metrics->width = 0.0f;
++            metrics->height = list_empty(&layout->lines) ? 0.0f : line->metrics.height;
++            metrics->bidiLevel = is_rtl ? 1 : 0;
++            metrics->isText = TRUE;
++            metrics->isTrimmed = FALSE;
++
++            *point_x = metrics->left;
++            *point_y = metrics->top;
++            return S_OK;
++        }
+         level = run->object ? run->bidi_level : run->run->u.regular.run.bidiLevel;
+ 
+         metrics->textPosition = position;

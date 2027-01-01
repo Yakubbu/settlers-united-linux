@@ -1,0 +1,36 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: wined3d: Copy overlapping areas of one surface on the CPU
+
+Cures:  The Settlers IV, broken or repeated terrain while scrolling.
+Needed: S4 without the HD patch. Goes into wined3d.dll.
+
+S4 scrolls by copying its landscape picture onto itself, with source and
+destination overlapping. DirectDraw allows this. Wine passes it to the graphics
+card as a plain copy, where the result of an overlapping copy is undefined.
+The CPU path in Wine handles overlap correctly, so use it for this case.
+
+--- a/dlls/wined3d/surface.c
++++ b/dlls/wined3d/surface.c
+@@ -1499,6 +1499,22 @@
+ 
+     TRACE("Colour blit.\n");
+ 
++    /* Blits within the same sub-resource with overlapping source and
++     * destination rectangles are valid in ddraw (e.g. scrolling a surface
++     * onto itself), but GPU copies (glCopyImageSubData, glBlitFramebuffer,
++     * vkCmdCopyImage) leave overlapping regions undefined. The CPU blitter
++     * handles overlap correctly, so use it for this case. */
++    if (src_texture == dst_texture && src_sub_resource_idx == dst_sub_resource_idx)
++    {
++        RECT overlap;
++
++        if (IntersectRect(&overlap, &src_rect, &dst_rect))
++        {
++            TRACE("Overlapping blit within the same sub-resource, using CPU blitter.\n");
++            goto cpu;
++        }
++    }
++
+     /* In principle this would apply to depth blits as well, but we don't
+      * implement those in the CPU blitter at the moment. */
+     if ((dst_sub_resource->locations & dst_texture->resource.map_binding)

@@ -1,0 +1,170 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: dwrite: Draw justified text
+
+Cures:  HD patch, ragged right edge of the text in mission briefings.
+Needed: S4 with the HD patch, looks only. Goes into dwrite.dll.
+
+Spread the free width of each line over its spaces, except in the last line of
+a paragraph. Measuring text still uses the positions without spreading.
+
+--- a/dlls/dwrite/layout.c
++++ b/dlls/dwrite/layout.c
+@@ -178,6 +178,7 @@ struct layout_effective_run
+     UINT32 start;                 /* Text position relative to the nominal run. */
+     UINT32 glyphcount;            /* total glyph count in this run */
+     UINT16 *clustermap;           /* Clustermap allocated separately, not reused from nominal map. */
++    float *justified_advances;    /* Glyph advances with justification spacing, or NULL. */
+     bool underlined;              /* Set if this run is underlined */
+     D2D1_RECT_F bbox;             /* ink run box, top == bottom means it wasn't estimated yet */
+ 
+@@ -409,6 +410,7 @@ static void free_layout_effective_runs(struct dwrite_textlayout *layout)
+     {
+         list_remove(&run->entry);
+         free(run->clustermap);
++        free(run->justified_advances);
+         free(run);
+     }
+     list_init(&layout->text_runs);
+@@ -1858,8 +1860,124 @@ static void layout_apply_centered_alignment(struct dwrite_textlayout *layout)
+     layout->metrics.left = (layout->metrics.layoutWidth - layout->metrics.width) / 2.0f;
+ }
+ 
++static unsigned int layout_get_run_cluster_count(const struct dwrite_textlayout *layout,
++        const struct layout_effective_run *run)
++{
++    unsigned int c = run->first_cluster;
++
++    while (c < layout->cluster_count && layout->clusters[c].run == run->run
++            && layout->clusters[c].position < run->start + run->length)
++        ++c;
++
++    return max(c - run->first_cluster, 1);
++}
++
++static void layout_apply_justified_alignment(struct dwrite_textlayout *layout)
++{
++    struct layout_effective_run *run;
++    struct layout_line *line;
++
++    if (layout->format.readingdir == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)
++    {
++        FIXME("Justified alignment is not implemented for right-to-left text.\n");
++        layout_apply_leading_alignment(layout);
++        return;
++    }
++
++    LIST_FOR_EACH_ENTRY(line, &layout->lines, struct layout_line, entry)
++    {
++        unsigned int c, count, spaces = 0, last_text_cluster = 0;
++        float width = 0.0f, trailing = 0.0f, extra, shift = 0.0f;
++        BOOL has_text = FALSE;
++
++        LIST_FOR_EACH_ENTRY(run, &line->runs, struct layout_effective_run, line_entry)
++        {
++            run->align_dx = 0.0f;
++            width += run->width;
++            count = layout_get_run_cluster_count(layout, run);
++            for (c = run->first_cluster; c < run->first_cluster + count; ++c)
++            {
++                if (run->object || !layout->clustermetrics[c].isWhitespace)
++                {
++                    last_text_cluster = c;
++                    has_text = TRUE;
++                }
++            }
++        }
++
++        /* The last line of a paragraph is not justified. */
++        if (!has_text || line->metrics.newlineLength || !list_next(&layout->lines, &line->entry))
++            continue;
++
++        LIST_FOR_EACH_ENTRY(run, &line->runs, struct layout_effective_run, line_entry)
++        {
++            if (run->object)
++                continue;
++            count = layout_get_run_cluster_count(layout, run);
++            for (c = run->first_cluster; c < run->first_cluster + count; ++c)
++            {
++                if (!layout->clustermetrics[c].isWhitespace)
++                    continue;
++                if (c < last_text_cluster)
++                    ++spaces;
++                else
++                    trailing += layout->clustermetrics[c].width;
++            }
++        }
++
++        extra = layout->metrics.layoutWidth - (width - trailing);
++        if (!spaces || extra <= 0.0f)
++            continue;
++        extra /= spaces;
++
++        LIST_FOR_EACH_ENTRY(run, &line->runs, struct layout_effective_run, line_entry)
++        {
++            const struct regular_layout_run *regular;
++            UINT32 start_glyph;
++
++            run->align_dx = shift;
++            if (run->object)
++                continue;
++
++            regular = &run->run->u.regular;
++            start_glyph = regular->clustermap[run->start];
++            if (!(run->justified_advances = malloc(run->glyphcount * sizeof(*run->justified_advances))))
++                return;
++            memcpy(run->justified_advances, &regular->run.glyphAdvances[start_glyph],
++                    run->glyphcount * sizeof(*run->justified_advances));
++
++            count = layout_get_run_cluster_count(layout, run);
++            for (c = run->first_cluster; c < run->first_cluster + count; ++c)
++            {
++                UINT32 next_glyph;
++
++                if (!layout->clustermetrics[c].isWhitespace || c >= last_text_cluster)
++                    continue;
++
++                if (c + 1 < run->first_cluster + count)
++                    next_glyph = run->clustermap[layout->clusters[c + 1].position - run->start];
++                else
++                    next_glyph = run->glyphcount;
++                if (next_glyph)
++                    run->justified_advances[next_glyph - 1] += extra;
++                shift += extra;
++            }
++        }
++    }
++
++    layout->metrics.left = 0.0f;
++}
++
+ static void layout_apply_text_alignment(struct dwrite_textlayout *layout)
+ {
++    struct layout_effective_run *run;
++
++    LIST_FOR_EACH_ENTRY(run, &layout->effective_runs, struct layout_effective_run, entry)
++    {
++        free(run->justified_advances);
++        run->justified_advances = NULL;
++    }
++
+     switch (layout->format.textalignment)
+     {
+     case DWRITE_TEXT_ALIGNMENT_LEADING:
+@@ -1872,7 +1990,7 @@ static void layout_apply_text_alignment(struct dwrite_textlayout *layout)
+         layout_apply_centered_alignment(layout);
+         break;
+     case DWRITE_TEXT_ALIGNMENT_JUSTIFIED:
+-        FIXME("alignment %d not implemented\n", layout->format.textalignment);
++        layout_apply_justified_alignment(layout);
+         break;
+     default:
+         ;
+@@ -4034,6 +4152,8 @@ static HRESULT WINAPI dwritetextlayout_Draw(IDWriteTextLayout4 *iface,
+         glyph_run.glyphIndices += start_glyph;
+         glyph_run.glyphAdvances += start_glyph;
+         glyph_run.glyphOffsets += start_glyph;
++        if (run->justified_advances)
++            glyph_run.glyphAdvances = run->justified_advances;
+ 
+         /* description */
+         descr = regular->descr;

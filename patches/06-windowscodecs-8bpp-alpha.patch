@@ -1,0 +1,99 @@
+From: Yakubbu <Yakubbu@users.noreply.github.com>
+Subject: windowscodecs: Support converting to 8bppAlpha
+
+Cures:  HD patch, S4 hangs when a map is chosen, with endless errors in the log
+        (in some versions black terrain), because its masks cannot be loaded.
+Needed: S4 with the HD patch. Goes into windowscodecs.dll, which must also be
+        registered again in the Wine prefix (install.py does it).
+
+--- a/dlls/windowscodecs/converter.c
++++ b/dlls/windowscodecs/converter.c
+@@ -1713,6 +1713,51 @@ static HRESULT copypixels_to_32bppGrayFloat(struct FormatConverter *This, const
+     return hr;
+ }
+ 
++static HRESULT copypixels_to_8bppAlpha(struct FormatConverter *This, const WICRect *prc,
++    UINT cbStride, UINT cbBufferSize, BYTE *pbBuffer, enum pixelformat source_format)
++{
++    UINT srcstride, srcdatasize;
++    BYTE *srcdata;
++    HRESULT hr;
++
++    if (source_format == format_8bppAlpha)
++    {
++        if (prc)
++            return IWICBitmapSource_CopyPixels(This->source, prc, cbStride, cbBufferSize, pbBuffer);
++
++        return S_OK;
++    }
++
++    if (!prc)
++        return copypixels_to_32bppBGRA(This, NULL, cbStride, cbBufferSize, pbBuffer, source_format);
++
++    srcstride = 4 * prc->Width;
++    srcdatasize = srcstride * prc->Height;
++
++    if (!(srcdata = malloc(srcdatasize)))
++        return E_OUTOFMEMORY;
++
++    hr = copypixels_to_32bppBGRA(This, prc, srcstride, srcdatasize, srcdata, source_format);
++    if (SUCCEEDED(hr))
++    {
++        BYTE *src = srcdata, *dst = pbBuffer;
++        INT x, y;
++
++        for (y = 0; y < prc->Height; ++y)
++        {
++            for (x = 0; x < prc->Width; ++x)
++                dst[x] = src[4 * x + 3];
++
++            src += srcstride;
++            dst += cbStride;
++        }
++    }
++
++    free(srcdata);
++
++    return hr;
++}
++
+ static HRESULT copypixels_to_8bppGray(struct FormatConverter *This, const WICRect *prc,
+     UINT cbStride, UINT cbBufferSize, BYTE *pbBuffer, enum pixelformat source_format)
+ {
+@@ -2434,7 +2479,7 @@ static const struct pixelformatinfo supported_formats[] = {
+     {format_48bppRGB, &GUID_WICPixelFormat48bppRGB, NULL},
+     {format_64bppRGBA, &GUID_WICPixelFormat64bppRGBA, copypixels_to_64bppRGBA},
+     {format_32bppCMYK, &GUID_WICPixelFormat32bppCMYK, NULL},
+-    {format_8bppAlpha, &GUID_WICPixelFormat8bppAlpha, NULL},
++    {format_8bppAlpha, &GUID_WICPixelFormat8bppAlpha, copypixels_to_8bppAlpha},
+     {format_48bppBGR, &GUID_WICPixelFormat48bppBGR, NULL},
+     {format_64bppRGB, &GUID_WICPixelFormat64bppRGB, NULL},
+     {format_64bppBGRA, &GUID_WICPixelFormat64bppBGRA, NULL},
+--- a/dlls/windowscodecs/regsvr.c
++++ b/dlls/windowscodecs/regsvr.c
+@@ -1688,6 +1688,7 @@ static GUID const * const converter_formats[] = {
+     &GUID_WICPixelFormat96bppRGBFloat,
+     &GUID_WICPixelFormat128bppRGBFloat,
+     &GUID_WICPixelFormat128bppRGBAFloat,
++    &GUID_WICPixelFormat8bppAlpha,
+     NULL
+ };
+ 
+@@ -2278,6 +2279,17 @@ static struct regsvr_pixelformat const pixelformat_list[] = {
+         WICPixelFormatNumericRepresentationUnsignedInteger,
+         0
+     },
++    {   &GUID_WICPixelFormat8bppAlpha,
++        "The Wine Project",
++        "8bpp Alpha",
++        NULL, /* no version */
++        &GUID_VendorMicrosoft,
++        8, /* bitsperpixel */
++        1, /* channel count */
++        channel_masks_8bit,
++        WICPixelFormatNumericRepresentationUnsignedInteger,
++        1
++    },
+     {   &GUID_WICPixelFormat16bppGray,
+         "The Wine Project",
+         "16bpp Grayscale",
